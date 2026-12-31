@@ -19,21 +19,20 @@
 #ifndef AKVCAM_FRAME_TYPES_H
 #define AKVCAM_FRAME_TYPES_H
 
+#include <linux/types.h>
+
 struct akvcam_frame;
 typedef struct akvcam_frame *akvcam_frame_t;
 typedef const struct akvcam_frame *akvcam_frame_ct;
 
-typedef enum
+static inline uint32_t akvcam_xyza(int x, int y, int z, int a)
 {
-    AKVCAM_SCALING_FAST,
-    AKVCAM_SCALING_LINEAR
-} AKVCAM_SCALING;
+    return ((a & 0xff) << 24) | ((x & 0xff) << 16) | ((y & 0xff) << 8) | (z & 0xff);
+}
 
-typedef enum
+static inline uint32_t akvcam_xyz(int x, int y, int z)
 {
-    AKVCAM_ASPECT_RATIO_IGNORE,
-    AKVCAM_ASPECT_RATIO_KEEP,
-    AKVCAM_ASPECT_RATIO_EXPANDING
-} AKVCAM_ASPECT_RATIO;
+    return akvcam_xyza(x, y, z, 255);
+}
 
 #endif // AKVCAM_FRAME_TYPES_H

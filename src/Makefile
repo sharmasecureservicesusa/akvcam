@@ -1,5 +1,5 @@
 MODULE_NAME = akvcam
-MODULE_VERSION = 1.2.0
+MODULE_VERSION = 2.0.0
 KERNEL_ROOT ?= $(shell realpath /lib/modules/$(shell uname -r))
 KERNEL_DIR ?= $(KERNEL_ROOT)/build
 COPY = cp -f
@@ -25,17 +25,21 @@ akvcam-objs := \
 	module.o \
 	attributes.o \
 	buffers.o \
+	color_convert.o \
 	controls.o \
+	converter.o \
 	device.o \
 	driver.o \
 	file_read.o \
 	format.o \
+	format_specs.o \
 	frame.o \
-	global_deleter.o \
+	frame_filter.o \
 	ioctl.o \
 	list.o \
 	log.o \
 	map.o \
+	proc.o \
 	rbuffer.o \
 	settings.o \
 	utils.o

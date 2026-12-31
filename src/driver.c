@@ -16,7 +16,9 @@
  * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
  */
 
+#include <linux/mutex.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 #include <linux/version.h>
 #include <linux/videodev2.h>
 
@@ -24,8 +26,12 @@
 #include "buffers.h"
 #include "device.h"
 #include "format.h"
+#include "format_specs.h"
+#include "frame.h"
+#include "frame_filter.h"
 #include "list.h"
 #include "log.h"
+#include "proc.h"
 #include "settings.h"
 
 typedef struct
@@ -41,12 +47,17 @@ typedef struct
     char name[AKVCAM_MAX_STRING_SIZE];
     char description[AKVCAM_MAX_STRING_SIZE];
     akvcam_devices_list_t devices;
+    struct mutex devices_mutex;
+    struct workqueue_struct *elastic_wq;
+    akvcam_frame_t default_frame;
+    akvcam_frame_filter_t frame_filter;
 } akvcam_driver, *akvcam_driver_t;
 
 static akvcam_driver_t akvcam_driver_global = NULL;
 
 bool akvcam_driver_register(void);
 void akvcam_driver_unregister(void);
+akvcam_frame_t akvcam_driver_load_default_frame(akvcam_settings_t settings);
 akvcam_matrix_t akvcam_driver_read_formats(akvcam_settings_t settings);
 akvcam_formats_list_t akvcam_driver_read_format(akvcam_settings_t settings);
 akvcam_devices_list_t akvcam_driver_read_devices(akvcam_settings_t settings,
@@ -64,11 +75,12 @@ void akvcam_driver_print_devices(void);
 void akvcam_driver_print_formats(akvcam_device_ct device);
 void akvcam_driver_print_connections(akvcam_device_ct device);
 akvcam_driver_rw_mode_strings_ct akvcam_driver_rw_mode_strs(void);
+static bool akvcam_driver_enable_elastic(void);
+static void akvcam_driver_elastic_shutdown(void);
 
 int akvcam_driver_init(const char *name, const char *description)
 {
     akvcam_settings_t settings;
-    akvcam_matrix_t available_formats;
 
     akpr_function();
 
@@ -77,12 +89,25 @@ int akvcam_driver_init(const char *name, const char *description)
 
     akpr_info("Initializing driver\n");
     akvcam_driver_global = kzalloc(sizeof(akvcam_driver), GFP_KERNEL);
+
+    if (!akvcam_driver_global)
+        return -ENOMEM;
+
     snprintf(akvcam_driver_global->name, AKVCAM_MAX_STRING_SIZE, "%s", name);
     snprintf(akvcam_driver_global->description, AKVCAM_MAX_STRING_SIZE, "%s", description);
+    mutex_init(&akvcam_driver_global->devices_mutex);
+    akvcam_driver_global->elastic_wq = NULL;
+    akvcam_driver_global->default_frame = NULL;
+    akvcam_driver_global->devices = NULL;
+    akvcam_driver_global->frame_filter = akvcam_frame_filter_new();
     akpr_info("Reading settings\n");
     settings = akvcam_settings_new();
 
     if (akvcam_settings_load(settings, akvcam_settings_file())) {
+        akvcam_matrix_t available_formats;
+
+        akvcam_driver_global->default_frame =
+                akvcam_driver_load_default_frame(settings);
         available_formats = akvcam_driver_read_formats(settings);
         akvcam_driver_global->devices =
                 akvcam_driver_read_devices(settings, available_formats);
@@ -90,11 +115,13 @@ int akvcam_driver_init(const char *name, const char *description)
         akvcam_driver_connect_devices(settings, akvcam_driver_global->devices);
     } else {
         akpr_err("Error reading settings\n");
+        akvcam_driver_global->default_frame = NULL;
         akvcam_driver_global->devices = akvcam_list_new();
     }
 
     akvcam_settings_delete(settings);
     akvcam_driver_register();
+    proc_create(akvcam_proc_file_name(), 0, NULL, akvcam_proc_info());
     akvcam_driver_print_devices();
 
     return 0;
@@ -107,9 +134,14 @@ void akvcam_driver_uninit(void)
     if (!akvcam_driver_global)
         return;
 
+    remove_proc_entry(akvcam_proc_file_name(), NULL);
+    akvcam_driver_elastic_shutdown();
     akvcam_driver_unregister();
     akvcam_list_delete(akvcam_driver_global->devices);
+    akvcam_frame_delete(akvcam_driver_global->default_frame);
+    akvcam_frame_filter_delete(akvcam_driver_global->frame_filter);
     kfree(akvcam_driver_global);
+    akvcam_driver_global = NULL;
 }
 
 const char *akvcam_driver_name(void)
@@ -133,20 +165,119 @@ uint akvcam_driver_version(void)
     return LINUX_VERSION_CODE;
 }
 
+struct workqueue_struct *akvcam_driver_elastic_wq(void)
+{
+    if (!akvcam_driver_global)
+        return NULL;
+
+    return akvcam_driver_global->elastic_wq;
+}
+
+static bool akvcam_driver_enable_elastic(void)
+{
+    if (!akvcam_driver_global)
+        return false;
+
+    /* A single ordered queue serializes the creation and removal of the
+     * elastic devices. */
+    if (!akvcam_driver_global->elastic_wq)
+        akvcam_driver_global->elastic_wq =
+                alloc_ordered_workqueue("akvcam-elastic", 0);
+
+    return akvcam_driver_global->elastic_wq != NULL;
+}
+
+static void akvcam_driver_elastic_shutdown(void)
+{
+    akvcam_devices_list_t devices;
+    akvcam_list_element_t it = NULL;
+
+    if (!akvcam_driver_global || !akvcam_driver_global->devices)
+        return;
+
+    mutex_lock(&akvcam_driver_global->devices_mutex);
+    devices = akvcam_list_new_copy(akvcam_driver_global->devices);
+    mutex_unlock(&akvcam_driver_global->devices_mutex);
+
+    for (;;) {
+        akvcam_device_t device = akvcam_list_next(devices, &it);
+
+        if (!it)
+            break;
+
+        if (akvcam_device_elastic(device))
+            akvcam_device_elastic_shutdown(device);
+    }
+
+    akvcam_list_delete(devices);
+
+    if (akvcam_driver_global->elastic_wq) {
+        destroy_workqueue(akvcam_driver_global->elastic_wq);
+        akvcam_driver_global->elastic_wq = NULL;
+    }
+}
+
+static bool akvcam_driver_same_device(const void *element_data,
+                                      const void *data)
+{
+    return element_data == data;
+}
+
+bool akvcam_driver_add_device(akvcam_device_t device)
+{
+    if (!akvcam_driver_global || !akvcam_driver_global->devices)
+        return false;
+
+    mutex_lock(&akvcam_driver_global->devices_mutex);
+    akvcam_list_push_back(akvcam_driver_global->devices,
+                          device,
+                          (akvcam_copy_t) akvcam_device_ref,
+                          (akvcam_delete_t) akvcam_device_delete);
+    mutex_unlock(&akvcam_driver_global->devices_mutex);
+
+    return true;
+}
+
+void akvcam_driver_remove_device(akvcam_device_t device)
+{
+    akvcam_list_element_t it;
+
+    if (!akvcam_driver_global || !akvcam_driver_global->devices)
+        return;
+
+    mutex_lock(&akvcam_driver_global->devices_mutex);
+    it = akvcam_list_find(akvcam_driver_global->devices,
+                          device,
+                          akvcam_driver_same_device);
+
+    if (it)
+        akvcam_list_erase(akvcam_driver_global->devices, it);
+
+    mutex_unlock(&akvcam_driver_global->devices_mutex);
+}
+
 bool akvcam_driver_register(void)
 {
     akvcam_list_element_t element = NULL;
 
     // Register numbered devices first.
     for (;;) {
+        int32_t dev_num;
         akvcam_device_t device =
                 akvcam_list_next(akvcam_driver_global->devices, &element);
 
         if (!element)
             break;
 
-        if (akvcam_device_num(device) >= 0)
-            akvcam_device_register(device);
+        dev_num = akvcam_device_num(device);
+
+        if (dev_num >= 0)
+            if (!akvcam_device_register(device)) {
+                const char *dev_description = akvcam_device_description(device);
+                akpr_warning("Failed to register device %i as '%s'\n",
+                             dev_num,
+                             dev_description);
+            }
     }
 
     // Register the remaining devices
@@ -187,6 +318,27 @@ void akvcam_driver_unregister(void)
 
         akvcam_device_unregister(device);
     }
+}
+
+akvcam_frame_t  akvcam_driver_load_default_frame(akvcam_settings_t settings)
+{
+    char *file_name;
+    akvcam_frame_t frame;
+    bool loaded;
+
+    akvcam_settings_begin_group(settings, "General");
+    file_name = akvcam_settings_value(settings, "default_frame");
+    frame = akvcam_frame_new(NULL);
+    loaded = akvcam_frame_load(frame, file_name);
+    akvcam_settings_end_group(settings);
+
+    if (!loaded) {
+        akvcam_frame_delete(frame);
+
+        return NULL;
+    }
+
+    return frame;
 }
 
 akvcam_matrix_t akvcam_driver_read_formats(akvcam_settings_t settings)
@@ -274,7 +426,7 @@ akvcam_formats_list_t akvcam_driver_read_format(akvcam_settings_t settings)
         if (!it)
             break;
 
-        pix_format = akvcam_format_fourcc_from_string(akvcam_list_at(format_list, 0));
+        pix_format = akvcam_fourcc_from_string(akvcam_list_at(format_list, 0));
         width = akvcam_settings_to_uint32(akvcam_list_at(format_list, 1));
         height = akvcam_settings_to_uint32(akvcam_list_at(format_list, 2));
         frame_rate = akvcam_settings_to_frac(akvcam_list_at(format_list, 3));
@@ -342,17 +494,20 @@ akvcam_device_t akvcam_driver_read_device(akvcam_settings_t settings,
     AKVCAM_DEVICE_TYPE type;
     akvcam_string_list_t modes;
     AKVCAM_RW_MODE mode;
+    char *type_str;
     char *description;
     akvcam_formats_list_t formats;
     akvcam_driver_rw_mode_strings_ct rw_mode_strings =
             akvcam_driver_rw_mode_strs();
+    char *rw_mode_str;
     size_t i;
 
     akpr_info("Reading device\n");
 
-    type = strcmp(akvcam_settings_value(settings, "type"),
-                  "output") == 0? AKVCAM_DEVICE_TYPE_OUTPUT:
-                                  AKVCAM_DEVICE_TYPE_CAPTURE;
+    type_str = akvcam_settings_value(settings, "type");
+    type = type_str && strcmp(type_str, "output") == 0?
+               AKVCAM_DEVICE_TYPE_OUTPUT:
+               AKVCAM_DEVICE_TYPE_CAPTURE;
     description = akvcam_settings_value(settings, "description");
 
     if (akvcam_strlen(description) < 1) {
@@ -376,26 +531,73 @@ akvcam_device_t akvcam_driver_read_device(akvcam_settings_t settings,
     if (!mode)
         mode |= AKVCAM_RW_MODE_MMAP | AKVCAM_RW_MODE_USERPTR;
 
-    akpr_info("Device mode: %s\n", akvcam_string_from_rw_mode(mode));
+    rw_mode_str = kzalloc(AKVCAM_MAX_STRING_SIZE, GFP_KERNEL);
+    akvcam_string_from_rw_mode(mode, rw_mode_str, AKVCAM_MAX_STRING_SIZE);
+    akpr_info("Device mode: %s\n", rw_mode_str);
+    kfree(rw_mode_str);
     formats = akvcam_driver_read_device_formats(settings, available_formats);
 
-    if (akvcam_list_empty(formats)) {
-        pr_err("Can't read device formats\n");
-        akvcam_list_delete(formats);
+    // In direct_mode only the first configured format is used.
+    if (akvcam_settings_contains(settings, "direct_mode")
+        && akvcam_settings_value_bool(settings, "direct_mode")) {
+        while (akvcam_list_size(formats) > 1) {
+            akvcam_list_element_t last =
+                    akvcam_list_it(formats, akvcam_list_size(formats) - 1);
+            akvcam_list_erase(formats, last);
+        }
+    }
 
-        return NULL;
+    if (akvcam_list_empty(formats)) {
+        /* An absent or empty "formats" key enables dynamic formats. A key
+         * with values that can't be resolved is still a configuration
+         * error. */
+        if (akvcam_strlen(akvcam_settings_value(settings, "formats")) > 0) {
+            pr_err("Can't read device formats\n");
+            akvcam_list_delete(formats);
+
+            return NULL;
+        }
+
+        akpr_info("No formats defined, using dynamic formats\n");
     }
 
     device = akvcam_device_new("akvcam-device",
                                description,
                                type,
                                mode,
-                               formats);
+                               formats,
+                               akvcam_driver_global->default_frame,
+                               akvcam_driver_global->frame_filter);
     akvcam_list_delete(formats);
+
+    if (akvcam_settings_contains(settings, "direct_mode"))
+        akvcam_device_set_direct_mode(device,
+                                      akvcam_settings_value_bool(settings, "direct_mode"));
+
+    if (akvcam_device_dynamic_formats(device)
+        && akvcam_device_direct_mode(device))
+        akpr_warning("direct_mode with dynamic formats: formats must match "
+                     "between connected devices at runtime\n");
 
     if (akvcam_settings_contains(settings, "videonr"))
         akvcam_device_set_num(device,
                               akvcam_settings_value_int32(settings, "videonr"));
+
+    if (akvcam_settings_contains(settings, "elastic")
+        && akvcam_settings_value_bool(settings, "elastic")) {
+        if (type != AKVCAM_DEVICE_TYPE_OUTPUT) {
+            akpr_warning("'elastic' is only valid for output devices, "
+                         "ignoring it\n");
+        } else if (!akvcam_driver_enable_elastic()) {
+            akpr_err("Can't enable elastic devices\n");
+        } else {
+            int32_t elastic_max = akvcam_settings_contains(settings, "elastic_max")?
+                                      akvcam_settings_value_int32(settings, "elastic_max"):
+                                      8;
+
+            akvcam_device_set_elastic(device, true, elastic_max);
+        }
+    }
 
     if (!akvcam_device_v4l2_type(device)) {
         akvcam_device_delete(device);
@@ -443,13 +645,12 @@ akvcam_formats_list_t akvcam_driver_read_device_formats(akvcam_settings_t settin
 void akvcam_driver_connect_devices(akvcam_settings_t settings,
                                    akvcam_devices_list_t devices)
 {
-    akvcam_string_list_t connections;
     akvcam_devices_list_t connected_outputs;
-    akvcam_list_element_t it = NULL;
+    akvcam_list_element_t it;
     akvcam_device_t device;
     akvcam_device_t output;
     size_t n_connections;
-    u32 *connections_index;
+    u32 *connections_index = NULL;
     char *index_str;
     u32 index;
     size_t i;
@@ -459,6 +660,7 @@ void akvcam_driver_connect_devices(akvcam_settings_t settings,
     n_connections = akvcam_settings_begin_array(settings, "connections");
 
     for (i = 0; i < n_connections; i++) {
+        akvcam_string_list_t connections;
         size_t n_nodes;
 
         akvcam_settings_set_array_index(settings, i);
@@ -473,6 +675,7 @@ void akvcam_driver_connect_devices(akvcam_settings_t settings,
         }
 
         connections_index = kzalloc(sizeof(u32) * n_nodes, GFP_KERNEL);
+        it = NULL;
 
         for (j = 0;; j++) {
             index_str = akvcam_list_next(connections, &it);
@@ -531,6 +734,33 @@ void akvcam_driver_connect_devices(akvcam_settings_t settings,
                     connected_outputs = akvcam_device_connected_devices_nr(device);
 
                     if (akvcam_list_empty(connected_outputs)) {
+                        // Warn if direct_mode settings are inconsistent.
+                        if (akvcam_device_direct_mode(output)
+                            != akvcam_device_direct_mode(device)) {
+                            akpr_warning("Connection between devices %u and %u: "
+                                         "direct_mode mismatch - connection allowed "
+                                         "but may not work as expected\n",
+                                         connections_index[0],
+                                         connections_index[j]);
+                        } else if (akvcam_device_direct_mode(output)
+                                   && akvcam_device_direct_mode(device)) {
+                            // Both in direct_mode: formats must be identical.
+                            akvcam_format_t ofmt =
+                                    akvcam_device_format_nr(output);
+                            akvcam_format_t cfmt =
+                                    akvcam_device_format_nr(device);
+
+                            if (!akvcam_format_is_same_format(ofmt, cfmt)) {
+                                akpr_err("Connection between devices %u and %u "
+                                         "rejected: both are in direct_mode but "
+                                         "formats differ\n",
+                                         connections_index[0],
+                                         connections_index[j]);
+
+                                continue;
+                            }
+                        }
+
                         akvcam_list_push_back(connected_outputs,
                                               output,
                                               (akvcam_copy_t) akvcam_device_ref,
@@ -550,7 +780,11 @@ void akvcam_driver_connect_devices(akvcam_settings_t settings,
             }
 
         kfree(connections_index);
+        connections_index = NULL;
     }
+
+    if (connections_index)
+        kfree(connections_index);
 
     akvcam_settings_end_array(settings);
     akvcam_settings_end_group(settings);
@@ -598,11 +832,18 @@ void akvcam_driver_print_devices(void)
         akpr_info("Device: /dev/video%d\n", akvcam_device_num(device));
         akpr_info("\tDescription: %s\n", akvcam_device_description(device));
 
+        if (akvcam_device_elastic(device))
+            akpr_info("\tElastic: yes (max %d capture devices)\n",
+                      akvcam_device_elastic_max(device));
+
         if (akvcam_device_type(device) == AKVCAM_DEVICE_TYPE_OUTPUT) {
             akpr_info("\tType: Output\n");
         } else {
             akpr_info("\tType: Capture\n");
         }
+
+        akpr_info("\tDirect mode: %s\n",
+                  akvcam_device_direct_mode(device)? "yes": "no");
 
         akpr_info("\tModes:\n");
         rw_mode = akvcam_device_rw_mode(device);
@@ -624,7 +865,10 @@ void akvcam_driver_print_formats(akvcam_device_ct device)
 
     formats = akvcam_device_formats(device);
 
-    if (akvcam_list_empty(formats)) {
+    if (akvcam_device_dynamic_formats(device)) {
+        akpr_info("\tFormats: dynamic (default %s)\n",
+                  akvcam_format_to_string(akvcam_device_format_nr(device)));
+    } else if (akvcam_list_empty(formats)) {
         akpr_warning("No formats defined\n");
     } else {
         akpr_info("\tFormats:\n");
@@ -648,7 +892,10 @@ void akvcam_driver_print_connections(akvcam_device_ct device)
     akvcam_list_element_t it = NULL;
 
     if (akvcam_list_empty(devices)) {
-        akpr_warning("No devices connected\n");
+        if (akvcam_device_elastic(device))
+            akpr_info("\tConnections: created on demand\n");
+        else
+            akpr_warning("No devices connected\n");
 
         return;
     }

@@ -54,7 +54,6 @@ static akvcam_attributes_controls_map akvcam_attributes_controls[] = {
     {NULL          , 0                      },
 };
 
-size_t akvcam_attributes_controls_count(void);
 __u32 akvcam_attributes_controls_id_by_name(const char *name);
 
 const struct attribute_group **akvcam_attributes_groups(AKVCAM_DEVICE_TYPE device_type)
@@ -64,28 +63,12 @@ const struct attribute_group **akvcam_attributes_groups(AKVCAM_DEVICE_TYPE devic
                 akvcam_attributes_capture_groups;
 }
 
-size_t akvcam_attributes_controls_count(void)
-{
-    static size_t count = 0;
-
-    if (count < 1) {
-        size_t i;
-
-        for (i = 0; akvcam_attributes_controls[i].name; i++)
-            count++;
-    }
-
-    return count;
-}
-
 __u32 akvcam_attributes_controls_id_by_name(const char *name)
 {
-    size_t count = akvcam_attributes_controls_count();
     size_t i;
 
-    for (i = 0; i < count; i++)
-        if (strcmp(akvcam_attributes_controls[i].name,
-                   name) == 0)
+    for (i = 0; akvcam_attributes_controls[i].name; i++)
+        if (strcmp(akvcam_attributes_controls[i].name, name) == 0)
             return akvcam_attributes_controls[i].id;
 
     return 0;
@@ -97,6 +80,7 @@ static ssize_t akvcam_attributes_connected_devices_show(struct device *dev,
 {
     struct video_device *vdev = to_video_device(dev);
     akvcam_device_t device = video_get_drvdata(vdev);
+    akvcam_device_t owner = device;
     akvcam_devices_list_t devices;
     akvcam_list_element_t it = NULL;
     size_t n = 0;
@@ -105,6 +89,7 @@ static ssize_t akvcam_attributes_connected_devices_show(struct device *dev,
     UNUSED(attribute);
     devices = akvcam_device_connected_devices_nr(device);
     memset(buffer, 0, PAGE_SIZE);
+    akvcam_device_connected_lock(owner);
 
     for (i = 0; i < 64 && PAGE_SIZE > n; i++) {
         device = akvcam_list_next(devices, &it);
@@ -112,11 +97,13 @@ static ssize_t akvcam_attributes_connected_devices_show(struct device *dev,
         if (!it)
             break;
 
-        n = snprintf(buffer + n,
-                     PAGE_SIZE - n,
-                     "/dev/video%d\n",
-                     akvcam_device_num(device));
+        n += snprintf(buffer + n,
+                      PAGE_SIZE - n,
+                      "/dev/video%d\n",
+                      akvcam_device_num(device));
     }
+
+    akvcam_device_connected_unlock(owner);
 
     return n;
 }
@@ -127,6 +114,7 @@ static ssize_t akvcam_attributes_streaming_devices_show(struct device *dev,
 {
     struct video_device *vdev = to_video_device(dev);
     akvcam_device_t device = video_get_drvdata(vdev);
+    akvcam_device_t owner = device;
     akvcam_devices_list_t devices;
     akvcam_list_element_t it = NULL;
     size_t n = 0;
@@ -136,20 +124,23 @@ static ssize_t akvcam_attributes_streaming_devices_show(struct device *dev,
     devices = akvcam_device_connected_devices_nr(device);
     memset(buffer, 0, PAGE_SIZE);
 
-    for (i = 0; i < 64;) {
+    akvcam_device_connected_lock(owner);
+
+    for (i = 0; i < 64 && n < PAGE_SIZE; i++) {
         device = akvcam_list_next(devices, &it);
 
         if (!it)
             break;
 
         if (akvcam_device_streaming(device)) {
-            n = snprintf(buffer + n,
-                         PAGE_SIZE - n,
-                         "/dev/video%d\n",
-                         akvcam_device_num(device));
-            i++;
+            n += snprintf(buffer + n,
+                          PAGE_SIZE - n,
+                          "/dev/video%d\n",
+                          akvcam_device_num(device));
         }
     }
+
+    akvcam_device_connected_unlock(owner);
 
     return n;
 }
@@ -237,6 +228,9 @@ static ssize_t akvcam_attributes_menu_show(struct device *dev,
     controls = akvcam_device_controls_nr(device);
     value = akvcam_controls_string_value(controls, id);
     memset(buffer, 0, PAGE_SIZE);
+
+    if (!value)
+        return -EINVAL;
 
     return snprintf(buffer, PAGE_SIZE, "%s\n", value);
 }

@@ -21,16 +21,14 @@
 #include <media/v4l2-ctrls.h>
 
 #include "controls.h"
+#include "converter_types.h"
 #include "frame_types.h"
-#include "log.h"
 
 struct akvcam_controls
 {
     struct kref ref;
     struct v4l2_ctrl_handler handler;
     akvcam_signal_callback(controls, updated);
-    const struct v4l2_ctrl_config *control_params;
-    size_t n_controls;
 };
 
 akvcam_signal_define(controls, updated)
@@ -50,14 +48,15 @@ static const struct v4l2_ctrl_config akvcam_controls_capture[] = {
 };
 
 static const char * const akvcam_controls_scaling_menu[] = {
-    [AKVCAM_SCALING_FAST  ] = "Fast"  ,
-    [AKVCAM_SCALING_LINEAR] = "Linear",
+    [AKVCAM_SCALING_MODE_FAST  ] = "Fast"  ,
+    [AKVCAM_SCALING_MODE_LINEAR] = "Linear",
 };
 
 static const char * const akvcam_controls_aspect_menu[] = {
-    [AKVCAM_ASPECT_RATIO_IGNORE   ] = "Ignore"   ,
-    [AKVCAM_ASPECT_RATIO_KEEP     ] = "Keep"     ,
-    [AKVCAM_ASPECT_RATIO_EXPANDING] = "Expanding",
+    [AKVCAM_ASPECT_RATIO_MODE_IGNORE   ] = "Ignore"   ,
+    [AKVCAM_ASPECT_RATIO_MODE_KEEP     ] = "Keep"     ,
+    [AKVCAM_ASPECT_RATIO_MODE_EXPANDING] = "Expanding",
+    [AKVCAM_ASPECT_RATIO_MODE_FIT      ] = "Fit"      ,
 };
 
 static const struct v4l2_ctrl_config akvcam_controls_output[] = {
@@ -92,30 +91,30 @@ static const struct v4l2_ctrl_config akvcam_controls_output[] = {
     {.id = 0},
 };
 
-size_t akvcam_controls_capture_count(void);
-size_t akvcam_controls_output_count(void);
-int akvcam_controls_cotrol_changed(struct v4l2_ctrl *control);
+int akvcam_controls_control_changed(struct v4l2_ctrl *control);
 
 akvcam_controls_t akvcam_controls_new(AKVCAM_DEVICE_TYPE device_type)
 {
     akvcam_controls_t self = kzalloc(sizeof(struct akvcam_controls), GFP_KERNEL);
+    const struct v4l2_ctrl_config *control_params;
+    size_t n_controls = 0;
     size_t i;
 
     kref_init(&self->ref);
 
     // Initialize controls with default values.
-    if (device_type == AKVCAM_DEVICE_TYPE_OUTPUT) {
-        self->control_params = akvcam_controls_output;
-        self->n_controls = akvcam_controls_output_count();
-    } else {
-        self->control_params = akvcam_controls_capture;
-        self->n_controls = akvcam_controls_capture_count();
-    }
+    if (device_type == AKVCAM_DEVICE_TYPE_OUTPUT)
+        control_params = akvcam_controls_output;
+    else
+        control_params = akvcam_controls_capture;
 
-    v4l2_ctrl_handler_init(&self->handler, self->n_controls);
+    for (i = 0; control_params[i].id; i++)
+        n_controls++;
 
-    for (i = 0; i < self->n_controls; i++) {
-        const struct v4l2_ctrl_config *params = self->control_params + i;
+    v4l2_ctrl_handler_init(&self->handler, n_controls);
+
+    for (i = 0; control_params[i].id; i++) {
+        const struct v4l2_ctrl_config *params = control_params + i;
 
         if (params->id < AKVCAM_CID_BASE) {
             const char *name;
@@ -161,7 +160,7 @@ akvcam_controls_t akvcam_controls_new(AKVCAM_DEVICE_TYPE device_type)
 static void akvcam_controls_free(struct kref *ref)
 {
     akvcam_controls_t self = container_of(ref, struct akvcam_controls, ref);
-    v4l2_ctrl_handler_free(&self->handler);;
+    v4l2_ctrl_handler_free(&self->handler);
     kfree(self);
 }
 
@@ -178,6 +177,7 @@ akvcam_controls_t akvcam_controls_ref(akvcam_controls_t self)
 
     return self;
 }
+
 __s32 akvcam_controls_value(akvcam_controls_t self, __u32 id)
 {
     struct v4l2_ctrl *control = v4l2_ctrl_find(&self->handler, id);
@@ -226,7 +226,8 @@ int akvcam_controls_set_string_value(akvcam_controls_t self, __u32 id, const cha
         return -EINVAL;
 
     for (i = 0; i <= control->maximum; i++)
-        if (strncmp(control->qmenu[i], value, AKVCAM_MAX_STRING_SIZE) == 0) {
+        if (control->qmenu[i]
+            && strncmp(control->qmenu[i], value, AKVCAM_MAX_STRING_SIZE) == 0) {
             result = 0;
 
             break;
@@ -250,35 +251,7 @@ struct v4l2_ctrl_handler *akvcam_controls_handler(akvcam_controls_t self)
     return self->handler.error? NULL: &self->handler;
 }
 
-size_t akvcam_controls_capture_count(void)
-{
-    static size_t count = 0;
-
-    if (count < 1) {
-        size_t i;
-
-        for (i = 0; akvcam_controls_capture[i].id; i++)
-            count++;
-    }
-
-    return count;
-}
-
-size_t akvcam_controls_output_count(void)
-{
-    static size_t count = 0;
-
-    if (count < 1) {
-        size_t i;
-
-        for (i = 0; akvcam_controls_output[i].id; i++)
-            count++;
-    }
-
-    return count;
-}
-
-int akvcam_controls_cotrol_changed(struct v4l2_ctrl *control)
+int akvcam_controls_control_changed(struct v4l2_ctrl *control)
 {
     akvcam_controls_t self =
             container_of(control->handler, struct akvcam_controls, handler);
@@ -289,5 +262,5 @@ int akvcam_controls_cotrol_changed(struct v4l2_ctrl *control)
 }
 
 static const struct v4l2_ctrl_ops akvcam_controls_ops = {
-    .s_ctrl = akvcam_controls_cotrol_changed,
+    .s_ctrl = akvcam_controls_control_changed,
 };

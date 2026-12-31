@@ -25,10 +25,11 @@
 #include "buffers.h"
 #include "device.h"
 #include "format.h"
+#include "format_specs_types.h"
 #include "frame.h"
 #include "log.h"
 
-#define AKVCAM_BUFFERS_MIN 4
+#define AKVCAM_BUFFERS_MIN 2
 
 typedef struct {
     struct vb2_v4l2_buffer vb;
@@ -57,26 +58,11 @@ akvcam_signal_define(buffers, streaming_stopped)
 
 enum vb2_io_modes akvcam_buffers_io_modes_from_device_type(enum v4l2_buf_type type,
                                                            AKVCAM_RW_MODE rw_mode);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
 int akvcam_buffers_queue_setup(struct vb2_queue *queue,
                                unsigned int *num_buffers,
                                unsigned int *num_planes,
                                unsigned int sizes[],
                                struct device *alloc_devs[]);
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
-int akvcam_buffers_queue_setup(struct vb2_queue *queue,
-                               unsigned int *num_buffers,
-                               unsigned int *num_planes,
-                               unsigned int sizes[],
-                               void *alloc_devs[]);
-#else
-int akvcam_buffers_queue_setup(struct vb2_queue *queue,
-                               const void *parg,
-                               unsigned int *num_buffers,
-                               unsigned int *num_planes,
-                               unsigned int sizes[],
-                               void *alloc_devs[]);
-#endif
 int akvcam_buffers_buffer_prepare(struct vb2_buffer *buffer);
 void akvcam_buffers_buffer_queue(struct vb2_buffer *buffer);
 int akvcam_buffers_start_streaming(struct vb2_queue *queue, unsigned int count);
@@ -104,7 +90,8 @@ akvcam_buffers_t akvcam_buffers_new(AKVCAM_RW_MODE rw_mode,
     self->queue.mem_ops = &vb2_vmalloc_memops;
     self->queue.ops = &akvcam_akvcam_buffers_queue_ops;
     self->queue.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
-    self->queue.min_buffers_needed = AKVCAM_BUFFERS_MIN;
+
+    akvcam_buffers_set_count(self, AKVCAM_BUFFERS_MIN);
 
     return self;
 }
@@ -130,9 +117,14 @@ akvcam_buffers_t akvcam_buffers_ref(akvcam_buffers_t self)
     return self;
 }
 
+akvcam_format_t akvcam_buffers_format_nr(akvcam_buffers_ct self)
+{
+    return self->format;
+}
+
 akvcam_format_t akvcam_buffers_format(akvcam_buffers_ct self)
 {
-    return akvcam_format_new_copy(self->format);
+    return akvcam_format_ref(self->format);
 }
 
 void akvcam_buffers_set_format(akvcam_buffers_t self, akvcam_format_ct format)
@@ -142,12 +134,20 @@ void akvcam_buffers_set_format(akvcam_buffers_t self, akvcam_format_ct format)
 
 size_t akvcam_buffers_count(akvcam_buffers_ct self)
 {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 8, 0)
     return self->queue.min_buffers_needed;
+#else
+    return self->queue.min_queued_buffers;
+#endif
 }
 
 void akvcam_buffers_set_count(akvcam_buffers_t self, size_t nbuffers)
 {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 8, 0)
     self->queue.min_buffers_needed = nbuffers;
+#else
+    self->queue.min_queued_buffers = nbuffers;
+#endif
 }
 
 akvcam_frame_t akvcam_buffers_read_frame(akvcam_buffers_t self)
@@ -169,23 +169,22 @@ akvcam_frame_t akvcam_buffers_read_frame(akvcam_buffers_t self)
 
     buf = list_entry(self->buffers.next, akvcam_buffers_buffer, list);
     list_del(&buf->list);
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
     buf->vb.vb2_buf.timestamp = ktime_get_ns();
-#else
-    v4l2_get_timestamp(&buf->vb.timestamp);
-#endif
-
     buf->vb.field = V4L2_FIELD_NONE;
     buf->vb.sequence = self->sequence++;
     mutex_unlock(&self->frames_mutex);
 
-    frame = akvcam_frame_new(self->format, NULL, 0);
+    frame = akvcam_frame_new(self->format);
 
     for (i = 0; i < buf->vb.vb2_buf.num_planes; i++) {
-        memcpy(akvcam_frame_plane_data(frame, i),
-               vb2_plane_vaddr(&buf->vb.vb2_buf, i),
-               akvcam_format_plane_size(self->format, i));
+        void *src = vb2_plane_vaddr(&buf->vb.vb2_buf, i);
+        void *dst = akvcam_frame_plane_data(frame, i);
+        size_t payload = vb2_get_plane_payload(&buf->vb.vb2_buf, i);
+        size_t expected = akvcam_format_memory_plane_size(self->format, i);
+        size_t copy_size = akvcam_min(payload, expected);
+
+        if (src && dst && copy_size > 0)
+            memcpy(dst, src, copy_size);
     }
 
     vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
@@ -213,21 +212,22 @@ int akvcam_buffers_write_frame(akvcam_buffers_t self, akvcam_frame_t frame)
 
     buf = list_entry(self->buffers.next, akvcam_buffers_buffer, list);
     list_del(&buf->list);
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
     buf->vb.vb2_buf.timestamp = ktime_get_ns();
-#else
-    v4l2_get_timestamp(&buf->vb.timestamp);
-#endif
-
     buf->vb.field = V4L2_FIELD_NONE;
     buf->vb.sequence = self->sequence++;
     mutex_unlock(&self->frames_mutex);
 
     for (i = 0; i < buf->vb.vb2_buf.num_planes; i++) {
-        memcpy(vb2_plane_vaddr(&buf->vb.vb2_buf, i),
-               akvcam_frame_plane_data(frame, i),
-               vb2_plane_size(&buf->vb.vb2_buf, i));
+        void *dst = vb2_plane_vaddr(&buf->vb.vb2_buf, i);
+        void *src = akvcam_frame_plane_data(frame, i);
+        size_t frame_size = akvcam_format_memory_plane_size(self->format, i);
+        size_t buf_size = vb2_plane_size(&buf->vb.vb2_buf, i);
+        size_t copy_size = akvcam_min(frame_size, buf_size);
+
+        if (dst && src && copy_size > 0) {
+            memcpy(dst, src, copy_size);
+            vb2_set_plane_payload(&buf->vb.vb2_buf, i, copy_size);
+        }
     }
 
     vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
@@ -264,54 +264,36 @@ enum vb2_io_modes akvcam_buffers_io_modes_from_device_type(enum v4l2_buf_type ty
     return io_modes;
 }
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
 int akvcam_buffers_queue_setup(struct vb2_queue *queue,
                                unsigned int *num_buffers,
                                unsigned int *num_planes,
                                unsigned int sizes[],
                                struct device *alloc_devs[])
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
-int akvcam_buffers_queue_setup(struct vb2_queue *queue,
-                               unsigned int *num_buffers,
-                               unsigned int *num_planes,
-                               unsigned int sizes[],
-                               void *alloc_devs[])
-#else
-int akvcam_buffers_queue_setup(struct vb2_queue *queue,
-                               const void *parg,
-                               unsigned int *num_buffers,
-                               unsigned int *num_planes,
-                               unsigned int sizes[],
-                               void *alloc_devs[])
-#endif
 {
     akvcam_buffers_t self = vb2_get_drv_priv(queue);
     size_t i;
     UNUSED(alloc_devs);
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 5, 0)
-    UNUSED(parg);
-#endif
-
     akpr_function();
 
     if (*num_buffers < 1)
         *num_buffers = 1;
 
     if (*num_planes > 0) {
-        if (*num_planes < akvcam_format_planes(self->format))
+        if (*num_planes != akvcam_format_memory_planes(self->format))
             return -EINVAL;
 
         for (i = 0; i < *num_planes; i++)
-            if (sizes[i] < akvcam_format_plane_size(self->format, i))
+            if (sizes[i] < akvcam_format_memory_plane_size(self->format, i))
                 return -EINVAL;
 
         return 0;
     }
 
-    *num_planes = akvcam_format_planes(self->format);
+    *num_planes = akvcam_min(akvcam_format_memory_planes(self->format),
+                             MAX_PLANES);
 
     for (i = 0; i < *num_planes; i++)
-        sizes[i] = akvcam_format_plane_size(self->format, i);
+        sizes[i] = akvcam_format_memory_plane_size(self->format, i);
 
     return 0;
 }
@@ -325,7 +307,7 @@ int akvcam_buffers_buffer_prepare(struct vb2_buffer *buffer)
     akpr_function();
 
     for (i = 0; i < buffer->num_planes; i++) {
-        size_t plane_size = akvcam_format_plane_size(self->format, i);
+        size_t plane_size = akvcam_format_memory_plane_size(self->format, i);
 
         if (vb2_plane_size(buffer, i) < plane_size)
             return -EINVAL;
@@ -347,10 +329,14 @@ void akvcam_buffers_buffer_queue(struct vb2_buffer *buffer)
 
     akpr_function();
 
-    if (!mutex_lock_interruptible(&self->frames_mutex)) {
-        list_add_tail(&buf->list, &self->buffers);
-        mutex_unlock(&self->frames_mutex);
+    if (mutex_lock_interruptible(&self->frames_mutex)) {
+        vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
+
+        return;
     }
+
+    list_add_tail(&buf->list, &self->buffers);
+    mutex_unlock(&self->frames_mutex);
 }
 
 int akvcam_buffers_start_streaming(struct vb2_queue *queue, unsigned int count)
@@ -390,6 +376,9 @@ static const struct vb2_ops akvcam_akvcam_buffers_queue_ops = {
     .buf_queue       = akvcam_buffers_buffer_queue,
     .start_streaming = akvcam_buffers_start_streaming,
     .stop_streaming  = akvcam_buffers_stop_streaming,
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0)
     .wait_prepare    = vb2_ops_wait_prepare,
     .wait_finish     = vb2_ops_wait_finish,
+#endif
 };

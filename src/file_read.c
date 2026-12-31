@@ -101,7 +101,12 @@ bool akvcam_file_open(akvcam_file_t self)
 
     if (IS_ERR(self->filp)) {
         int error = PTR_ERR(self->filp);
-        akpr_err("%s\n", akvcam_string_from_error(error));
+        char *error_str = kzalloc(AKVCAM_MAX_STRING_SIZE, GFP_KERNEL);
+
+        akvcam_string_from_error(error, error_str, AKVCAM_MAX_STRING_SIZE);
+        akpr_err("%s\n", error_str);
+        kfree(error_str);
+        self->filp = NULL;
 
         return false;
     }
@@ -189,7 +194,6 @@ bool akvcam_file_seek(akvcam_file_t self, ssize_t offset, AKVCAM_FILE_SEEK pos)
 size_t akvcam_file_read(akvcam_file_t self, void *data, size_t size)
 {
     loff_t offset;
-    ssize_t bytes_read;
     char read_block[AKVCAM_READ_BLOCK];
 
     if (!self->is_open || size < 1)
@@ -197,19 +201,13 @@ size_t akvcam_file_read(akvcam_file_t self, void *data, size_t size)
 
     while (self->file_bytes_read < self->size
            && akvcam_rbuffer_data_size(self->buffer) < size) {
-        offset = (loff_t) self->file_bytes_read;
+        ssize_t bytes_read;
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
+        offset = (loff_t) self->file_bytes_read;
         bytes_read = kernel_read(self->filp,
                                  read_block,
                                  AKVCAM_READ_BLOCK,
                                  &offset);
-#else
-        bytes_read = kernel_read(self->filp,
-                                 offset,
-                                 read_block,
-                                 AKVCAM_READ_BLOCK);
-#endif
 
         if (bytes_read < 1)
             break;
@@ -218,7 +216,7 @@ size_t akvcam_file_read(akvcam_file_t self, void *data, size_t size)
         self->file_bytes_read += (size_t) bytes_read;
     }
 
-    size = akvcam_min(akvcam_rbuffer_size(self->buffer), size);
+    size = akvcam_min(akvcam_rbuffer_data_size(self->buffer), size);
 
     if (size < 1)
         return 0;
@@ -266,18 +264,13 @@ char *akvcam_file_read_line(akvcam_file_t self)
             break;
 
         offset = (loff_t) self->file_bytes_read;
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
         bytes_read = kernel_read(self->filp,
                                  read_block,
                                  (size_t) bytes_read,
                                  &offset);
-#else
-        bytes_read = kernel_read(self->filp,
-                                 offset,
-                                 read_block,
-                                 (size_t) bytes_read);
-#endif
+
+        if (bytes_read < 1)
+            break;
 
         akvcam_rbuffer_queue_bytes(self->buffer, read_block, (size_t) bytes_read);
         self->file_bytes_read += (size_t) bytes_read;

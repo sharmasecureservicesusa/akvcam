@@ -20,8 +20,23 @@
 #define AKVCAM_FORMAT_H
 
 #include <linux/types.h>
+#include <linux/videodev2.h>
 
 #include "format_types.h"
+
+/* Limits and defaults used by devices without configured formats
+ * ("dynamic formats"). The maximum size must be a multiple of the size step
+ * of every supported pixel format (currently up to 4), so the maximum can
+ * always be reached.
+ */
+#define AKVCAM_DYNAMIC_DEFAULT_FOURCC  V4L2_PIX_FMT_YUV420
+#define AKVCAM_DYNAMIC_DEFAULT_WIDTH   640
+#define AKVCAM_DYNAMIC_DEFAULT_HEIGHT  480
+#define AKVCAM_DYNAMIC_DEFAULT_FPS     30
+#define AKVCAM_DYNAMIC_MAX_WIDTH       3840
+#define AKVCAM_DYNAMIC_MAX_HEIGHT      2160
+#define AKVCAM_DYNAMIC_MIN_FPS         1
+#define AKVCAM_DYNAMIC_MAX_FPS         120
 
 struct v4l2_fract;
 struct v4l2_format;
@@ -37,31 +52,30 @@ akvcam_format_t akvcam_format_ref(akvcam_format_t self);
 
 void akvcam_format_copy(akvcam_format_t self, akvcam_format_ct other);
 __u32 akvcam_format_fourcc(akvcam_format_ct self);
-void akvcam_format_set_fourcc(akvcam_format_t self, __u32 fourcc);
-const char *akvcam_format_fourcc_str(akvcam_format_ct self);
-void akvcam_format_set_fourcc_str(akvcam_format_t self, const char *fourcc);
 size_t akvcam_format_width(akvcam_format_ct self);
-void akvcam_format_set_width(akvcam_format_t self, size_t width);
 size_t akvcam_format_height(akvcam_format_ct self);
-void akvcam_format_set_height(akvcam_format_t self, size_t height);
 struct v4l2_fract akvcam_format_frame_rate(akvcam_format_ct self);
-void akvcam_format_set_frame_rate(akvcam_format_t self, const struct v4l2_fract frame_rate);
-size_t akvcam_format_bpp(akvcam_format_ct self);
-size_t akvcam_format_bypl(akvcam_format_ct self, size_t plane);
 size_t akvcam_format_size(akvcam_format_ct self);
 size_t akvcam_format_planes(akvcam_format_ct self);
-size_t akvcam_format_offset(akvcam_format_ct self, size_t plane);
+size_t akvcam_format_memory_planes(akvcam_format_ct self);
+size_t akvcam_format_memory_plane_size(akvcam_format_ct self, size_t plane);
+size_t akvcam_format_bpp(akvcam_format_ct self);
 size_t akvcam_format_plane_size(akvcam_format_ct self, size_t plane);
+size_t akvcam_format_pixel_size(akvcam_format_ct self, size_t plane);
+size_t akvcam_format_line_size(akvcam_format_ct self, size_t plane);
+size_t akvcam_format_offset(akvcam_format_ct self, size_t plane);
+size_t akvcam_format_bytes_used(akvcam_format_ct self, size_t plane);
+size_t akvcam_format_width_div(akvcam_format_ct self, size_t plane);
+size_t akvcam_format_height_div(akvcam_format_ct self, size_t plane);
 bool akvcam_format_is_valid(akvcam_format_ct self);
-void akvcam_format_clear(akvcam_format_t self);
+bool akvcam_format_is_same_format(akvcam_format_ct self, akvcam_format_ct other);
 const char *akvcam_format_to_string(akvcam_format_t self);
 
 // public static
-void akvcam_format_round_nearest(int width, int height,
-                                 int *owidth, int *oheight,
-                                 int align);
-__u32 akvcam_format_fourcc_from_string(const char *fourcc_str);
-const char *akvcam_format_string_from_fourcc(__u32 fourcc);
+bool akvcam_format_is_supported(__u32 fourcc);
+void akvcam_format_size_step(__u32 fourcc, size_t *step_width, size_t *step_height);
+akvcam_format_t akvcam_format_dynamic_default(void);
+akvcam_format_t akvcam_format_dynamic_nearest(akvcam_format_ct format);
 akvcam_format_t akvcam_format_nearest(akvcam_formats_list_ct formats,
                                       akvcam_format_ct format);
 akvcam_pixel_formats_list_t akvcam_format_pixel_formats(akvcam_formats_list_ct formats);
@@ -75,6 +89,5 @@ akvcam_format_ct akvcam_format_from_v4l2_nr(akvcam_formats_list_ct formats,
                                             const struct v4l2_format *format);
 akvcam_format_t akvcam_format_from_v4l2(akvcam_formats_list_ct formats,
                                         const struct v4l2_format *format);
-bool akvcam_format_have_multiplanar(akvcam_formats_list_ct formats);
 
 #endif // AKVCAM_FORMAT_H

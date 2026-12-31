@@ -21,14 +21,13 @@
 #include <linux/module.h>
 
 #include "driver.h"
-#include "global_deleter.h"
 #include "log.h"
 #include "settings.h"
 
 #define AKVCAM_DRIVER_NAME        "akvcam"
 #define AKVCAM_DRIVER_DESCRIPTION "AkVCam Virtual Camera"
 
-static int loglevel = 0;
+static int loglevel = LOGLEVEL_EMERG;
 module_param(loglevel, int, S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(loglevel, "Debug verbosity (-2 to 7)");
 
@@ -47,7 +46,6 @@ static int __init akvcam_init(void)
 static void __exit akvcam_uninit(void)
 {
     akvcam_driver_uninit();
-    akvcam_global_deleter_run();
 }
 
 module_init(akvcam_init)
@@ -56,4 +54,4 @@ module_exit(akvcam_uninit)
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Gonzalo Exequiel Pedone");
 MODULE_DESCRIPTION(AKVCAM_DRIVER_DESCRIPTION);
-MODULE_VERSION("1.2.0");
+MODULE_VERSION("2.0.0");

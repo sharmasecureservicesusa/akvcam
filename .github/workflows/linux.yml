@@ -1,0 +1,156 @@
+name: Linux Ubuntu
+
+on: [push, pull_request]
+
+env:
+  QTIFWVER: 4.8.1
+
+jobs:
+  build:
+    name: Ubuntu x86_64
+    runs-on: ubuntu-latest
+    strategy:
+      max-parallel: 10
+      fail-fast: false
+      matrix:
+       include:
+         # Do not update
+         - dockerimg: amd64/ubuntu:jammy
+           repository: v5.10.130
+           kernel_version: 5.10.130-0510130
+           kernel_version_c: 202207121545
+           upload: 1
+         - dockerimg: amd64/ubuntu:jammy
+           repository: v5.15.201
+           kernel_version: 5.15.201-0515201
+           kernel_version_c: 202602191605
+           upload: 0
+         - dockerimg: amd64/ubuntu:noble
+           repository: v6.1.166
+           kernel_version: 6.1.166-0601166
+           kernel_version_c: 202603051616
+           upload: 0
+         - dockerimg: amd64/ubuntu:noble
+           repository: v6.6.129
+           kernel_version: 6.6.129-0606129
+           kernel_version_c: 202603051541
+           upload: 0
+         - dockerimg: amd64/ubuntu:questing
+           repository: v6.12.76
+           kernel_version: 6.12.76-061276
+           kernel_version_c: 202603051545
+           upload: 0
+         - dockerimg: amd64/ubuntu:questing
+           repository: v6.18.14
+           kernel_version: 6.18.14-061814
+           kernel_version_c: 202602262345
+           upload: 0
+         - dockerimg: amd64/ubuntu:questing
+           repository: v6.19.4
+           kernel_version: 6.19.4-061904
+           kernel_version_c: 202602262342
+           upload: 0
+         - dockerimg: amd64/ubuntu:resolute
+           repository: v7.0-rc3
+           kernel_version: 7.0.0-070000rc3
+           kernel_version_c: 202603090038
+           upload: 0
+    steps:
+    - uses: actions/checkout@v2
+    - name: Release build
+      uses: addnab/docker-run-action@v3
+      if: ${{ startsWith(github.ref, 'refs/tags/') }}
+      with:
+        username: ${{ secrets.DOCKER_USERNAME }}
+        password: ${{ secrets.DOCKER_PASSWORD }}
+        registry: gcr.io
+        image: ${{ matrix.dockerimg }}
+        options: >-
+          --privileged
+          -v ${{ github.workspace }}:/sources
+          -e GITHUB_REF=${{ env.GITHUB_REF }}
+          -e GITHUB_SERVER_URL=${{ env.GITHUB_SERVER_URL }}
+          -e GITHUB_REPOSITORY=${{ env.GITHUB_REPOSITORY }}
+          -e GITHUB_RUN_ID=${{ env.GITHUB_RUN_ID }}
+          -e DOCKERIMG=${{ matrix.dockerimg }}
+          -e REPOSITORY=${{ matrix.repository }}
+          -e KERNEL_VERSION=${{ matrix.kernel_version }}
+          -e KERNEL_VERSION_C=${{ matrix.kernel_version_c }}
+          -e ARCHITECTURE=amd64
+          -e QTIFWVER=${{ env.QTIFWVER }}
+          -e UPLOAD=${{ matrix.upload }}
+        run: |
+          cd /sources
+          echo
+          echo Install dependencies
+          echo
+          chmod +x ports/ci/linux/install_deps.sh
+          ./ports/ci/linux/install_deps.sh
+          echo
+          echo Release Build
+          echo
+          chmod +x ports/ci/linux/build.sh
+          ./ports/ci/linux/build.sh
+          echo
+          echo Release Deploy
+          echo
+          chmod +x ports/ci/linux/deploy.sh
+          ./ports/ci/linux/deploy.sh
+    - name: Daily build
+      uses: addnab/docker-run-action@v3
+      if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      with:
+        username: ${{ secrets.DOCKER_USERNAME }}
+        password: ${{ secrets.DOCKER_PASSWORD }}
+        registry: gcr.io
+        image: ${{ matrix.dockerimg }}
+        options: >-
+          --privileged
+          -v ${{ github.workspace }}:/sources
+          -e GITHUB_REF=${{ env.GITHUB_REF }}
+          -e GITHUB_SERVER_URL=${{ env.GITHUB_SERVER_URL }}
+          -e GITHUB_REPOSITORY=${{ env.GITHUB_REPOSITORY }}
+          -e GITHUB_RUN_ID=${{ env.GITHUB_RUN_ID }}
+          -e DOCKERIMG=${{ matrix.dockerimg }}
+          -e REPOSITORY=${{ matrix.repository }}
+          -e KERNEL_VERSION=${{ matrix.kernel_version }}
+          -e KERNEL_VERSION_C=${{ matrix.kernel_version_c }}
+          -e ARCHITECTURE=amd64
+          -e QTIFWVER=${{ env.QTIFWVER }}
+          -e UPLOAD=${{ matrix.upload }}
+          -e DAILY_BUILD=1
+        run: |
+          cd /sources
+          echo
+          echo Install dependencies
+          echo
+          chmod +x ports/ci/linux/install_deps.sh
+          ./ports/ci/linux/install_deps.sh
+          echo
+          echo Daily Build
+          echo
+          chmod +x ports/ci/linux/build.sh
+          ./ports/ci/linux/build.sh
+          echo
+          echo Daily Deploy
+          echo
+          chmod +x ports/ci/linux/deploy.sh
+          ./ports/ci/linux/deploy.sh
+    - name: Release Upload
+      uses: softprops/action-gh-release@v1
+      if: ${{ startsWith(github.ref, 'refs/tags/') && matrix.upload }}
+      with:
+        files: packages-v5.10/*
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    - name: Daily Build Upload
+      uses: softprops/action-gh-release@v1
+      if: ${{ !startsWith(github.ref, 'refs/tags/') && matrix.upload }}
+      with:
+        body: "${{ github.event.head_commit.message }} (commit: ${{ github.sha }})<hr>**Note**: Ignore the commit information of the tag, the files in the release keep updating with every new build, these packages were built from ${{ github.sha }} commit."
+        prerelease: true
+        files: packages-v5.10/*
+        name: Daily Build
+        tag_name: daily-build
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
